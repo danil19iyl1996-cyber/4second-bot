@@ -562,7 +562,10 @@ async def create_own_bot(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     context.user_data['waiting_for_bot_token'] = True
 
 # ====================== РЕГИСТРАЦИЯ (Яндекс device flow) ======================
-YANDEX_CLIENT_ID = "23cabbbdc6cd418abb4b39c32c41195d"
+YANDEX_CLIENT_ID = os.getenv("YANDEX_CLIENT_ID", "23cabbbdc6cd418abb4b39c32c41195d")
+# Без client_secret обмен device_code -> токен возвращает invalid_client,
+# и лайки пользователя никогда не появляются.
+YANDEX_CLIENT_SECRET = os.getenv("YANDEX_CLIENT_SECRET", "53bc75238f0c4d08a118e51fe9203300")
 YANDEX_DEVICE_URL = "https://oauth.yandex.ru/device/code"
 YANDEX_TOKEN_URL = "https://oauth.yandex.ru/token"
 
@@ -584,6 +587,7 @@ def _device_token_request(device_code: str) -> dict:
             "grant_type": "device_code",
             "code": device_code,
             "client_id": YANDEX_CLIENT_ID,
+            "client_secret": YANDEX_CLIENT_SECRET,
         },
         timeout=20,
     )
@@ -595,6 +599,7 @@ async def _wait_device_token(chat_id: int, user_id: int, device_code: str,
     """Ждём, пока пользователь введёт код на ya.ru/device, и сохраняем токен."""
     wait = max(3, int(interval or 5))
     deadline = time.time() + 300
+    final_text = "⌛ Код устарел. Нажми «Регистрация» ещё раз, чтобы получить новый."
     while time.time() < deadline:
         await asyncio.sleep(wait)
         try:
@@ -609,7 +614,7 @@ async def _wait_device_token(chat_id: int, user_id: int, device_code: str,
             try:
                 await context.bot.send_message(
                     chat_id,
-                    "✅ Готово! Ты зарегистрирован — теперь бот видит твои лайки.\n"
+                    "✅ Готово! Ты зарегистрирован.\n"
                     "Открываю «Мои лайки»...",
                 )
             except Exception:
@@ -622,13 +627,18 @@ async def _wait_device_token(chat_id: int, user_id: int, device_code: str,
         if err == "slow_down":
             wait += 5
             continue
-        if err in ("expired_token", "access_denied"):
+        if err == "access_denied":
+            final_text = "🚫 Доступ отклонён на сайте Яндекса. Нажми «Регистрация» ещё раз."
+            break
+        if err in ("expired_token",):
+            break
+        if err:
+            log.warning("OAuth device flow: %s — %s", err, data.get("error_description"))
+            final_text = ("❌ Не получилось получить доступ к Яндекс.Музыке.\n"
+                          "Нажми «Регистрация» ещё раз.")
             break
     try:
-        await context.bot.send_message(
-            chat_id,
-            "⌛ Код устарел. Нажми «Регистрация» ещё раз, чтобы получить новый.",
-        )
+        await context.bot.send_message(chat_id, final_text)
     except Exception:
         pass
 
@@ -688,6 +698,16 @@ async def send_direct_tracks(msg, user_id: int, title: str, tracks):
     await msg.reply_text(f"✅ {title} отправлена! Нажми «⬇ 10 подряд» снова — получишь новые треки.")
 
 # ====================== МОИ ЛАЙКИ ======================
+def _account_label(ym) -> str:
+    """Логин аккаунта Яндекса, к которому привязан токен (для проверки, что это нужный аккаунт)."""
+    try:
+        acc = getattr(getattr(ym, 'me', None), 'account', None)
+        name = getattr(acc, 'login', None) or getattr(acc, 'display_name', None)
+        return str(name) if name else ""
+    except Exception:
+        return ""
+
+
 async def _show_likes_from(bot, chat_id: int, user_id: int, context: ContextTypes.DEFAULT_TYPE,
                            page: int = 0) -> None:
     """Загружает лайки пользователя и рисует список (из кнопки и из успешной регистрации)."""
@@ -701,15 +721,20 @@ async def _show_likes_from(bot, chat_id: int, user_id: int, context: ContextType
         return
     loading = await bot.send_message(chat_id, "Загружаю твои лайки...")
     try:
-        tracks = await asyncio.to_thread(lambda: make_client(token).users_likes_tracks().tracks)
+        ym = await asyncio.to_thread(make_client, token)
+        tl = await asyncio.to_thread(lambda: ym.users_likes_tracks())
+        tracks = list(getattr(tl, 'tracks', None) or []) if tl else []
     except Exception as e:
         log.exception("Не смог загрузить лайки")
         await loading.edit_text(err_text(e))
         return
+    label = _account_label(ym)
     if not tracks:
-        await loading.edit_text("Лайкнутых треков нет 🤷")
+        tail = f"\nАккаунт: {label}" if label else ""
+        await loading.edit_text("Лайкнутых треков нет 🤷" + tail)
         return
-    lid = store_list(context, user_id, tracks, "Мои лайки", "likes")
+    title = "Мои лайки" + (f" · {label}" if label else "")
+    lid = store_list(context, user_id, tracks, title, "likes")
     await render_list(context, lid, page, loading)
 
 
